@@ -312,50 +312,77 @@ T["new_pane() with options"]["errors on invalid input type"] = function()
 end
 
 -- =============================================================================
--- NOTIFICATION HELPER TESTS
+-- RESULT HANDLING & NOTIFICATIONS
 -- =============================================================================
-T["ok_notify()"] = new_set()
+-- The result callback and notification helpers are internal as of v0.1.0, so
+-- we exercise them through the public API by mocking vim.system to invoke its
+-- callback with a chosen result.
+-- =============================================================================
 
-T["ok_notify()"]["sends INFO level notification"] = function()
-	child.lua([[Zellij.ok_notify('Test message')]])
-
-	local notifications = child.lua_get([[_G.notifications]])
-	eq(#notifications, 1)
-	eq(notifications[1].msg, "Test message")
-	eq(notifications[1].level, vim.log.levels.INFO)
-	eq(notifications[1].opts.title, "ZELLIJ")
+-- Build child-side code that makes vim.system call back with a given result.
+local function mock_system_result(code, stdout, stderr)
+	return string.format(
+		[[
+    vim.system = function(cmd, opts, callback)
+      _G.captured_cmd = cmd
+      if callback then
+        callback({ code = %d, signal = 0, stdout = %q, stderr = %q })
+      end
+      return {}
+    end
+  ]],
+		code,
+		stdout or "",
+		stderr or ""
+	)
 end
 
-T["err_notify()"] = new_set()
+T["result handling"] = new_set()
 
-T["err_notify()"]["sends ERROR level notification"] = function()
-	child.lua([[Zellij.err_notify('Error message')]])
+T["result handling"]["does not notify on success by default"] = function()
+	child.lua(mock_system_result(0))
+	child.lua([[Zellij.new_pane('echo ok')]])
 
-	local notifications = child.lua_get([[_G.notifications]])
-	eq(#notifications, 1)
-	eq(notifications[1].msg, "Error message")
-	eq(notifications[1].level, vim.log.levels.ERROR)
-	eq(notifications[1].opts.title, "Zellij cmd failed")
+	eq(#child.lua_get([[_G.notifications]]), 0)
 end
 
--- =============================================================================
--- CALLBACK TESTS
--- =============================================================================
-T["_new_pane_callback()"] = new_set()
-
-T["_new_pane_callback()"]["does not notify on success (code 0)"] = function()
-	child.lua([[Zellij._new_pane_callback({ code = 0, stderr = '' })]])
-
-	local notifications = child.lua_get([[_G.notifications]])
-	eq(#notifications, 0)
-end
-
-T["_new_pane_callback()"]["notifies on error (non-zero code)"] = function()
-	child.lua([[Zellij._new_pane_callback({ code = 1, stderr = 'command failed' })]])
+T["result handling"]["notifies on error (non-zero exit)"] = function()
+	child.lua(mock_system_result(1, "", "boom"))
+	child.lua([[Zellij.new_pane('false')]])
 
 	local notifications = child.lua_get([[_G.notifications]])
 	eq(#notifications, 1)
 	eq(notifications[1].level, vim.log.levels.ERROR)
+end
+
+-- =============================================================================
+-- ON_CREATED CALLBACK
+-- =============================================================================
+-- new_pane/run/edit report the created pane id (parsed from stdout) via the
+-- on_created option, dispatched on the main loop with vim.schedule.
+-- =============================================================================
+T["on_created"] = new_set()
+
+T["on_created"]["receives the created pane id"] = function()
+	child.lua(mock_system_result(0, "terminal_7\n"))
+	child.lua([[
+    _G.created = 'UNSET'
+    Zellij.new_pane({ cmd = 'ipython', on_created = function(id) _G.created = id end })
+    vim.wait(50)
+  ]])
+
+	eq(child.lua_get([[_G.created]]), "terminal_7")
+end
+
+T["on_created"]["is not called when stdout has no id"] = function()
+	child.lua(mock_system_result(0, "no id here"))
+	child.lua([[
+    _G.created = 'UNSET'
+    Zellij.new_pane({ cmd = 'x', on_created = function(id) _G.created = id end })
+    vim.wait(50)
+  ]])
+
+	eq(child.lua_get([[_G.created]]), "UNSET")
 end
 
 -- =============================================================================
@@ -489,10 +516,9 @@ end
 T["notification configuration"] = new_set()
 
 T["notification configuration"]["respects on_success = true"] = function()
-	child.lua([[
-    Zellij.setup({ notifications = { on_success = true } })
-    Zellij._new_pane_callback({ code = 0, stderr = '' })
-  ]])
+	child.lua([[Zellij.setup({ notifications = { on_success = true } })]])
+	child.lua(mock_system_result(0))
+	child.lua([[Zellij.new_pane('echo ok')]])
 
 	local notifications = child.lua_get([[_G.notifications]])
 	eq(#notifications, 1)
@@ -500,24 +526,21 @@ T["notification configuration"]["respects on_success = true"] = function()
 end
 
 T["notification configuration"]["respects on_error = false"] = function()
-	child.lua([[
-    Zellij.setup({ notifications = { on_error = false } })
-    Zellij._new_pane_callback({ code = 1, stderr = 'error' })
-  ]])
+	child.lua([[Zellij.setup({ notifications = { on_error = false } })]])
+	child.lua(mock_system_result(1, "", "error"))
+	child.lua([[Zellij.new_pane('false')]])
 
-	local notifications = child.lua_get([[_G.notifications]])
-	eq(#notifications, 0)
+	eq(#child.lua_get([[_G.notifications]]), 0)
 end
 
 T["notification configuration"]["respects enabled = false"] = function()
-	child.lua([[
-    Zellij.setup({ notifications = { enabled = false, on_success = true, on_error = true } })
-    Zellij._new_pane_callback({ code = 0, stderr = '' })
-    Zellij._new_pane_callback({ code = 1, stderr = 'error' })
-  ]])
+	child.lua([[Zellij.setup({ notifications = { enabled = false, on_success = true, on_error = true } })]])
+	child.lua(mock_system_result(0))
+	child.lua([[Zellij.new_pane('echo ok')]])
+	child.lua(mock_system_result(1, "", "error"))
+	child.lua([[Zellij.new_pane('false')]])
 
-	local notifications = child.lua_get([[_G.notifications]])
-	eq(#notifications, 0) -- No notifications when disabled
+	eq(#child.lua_get([[_G.notifications]]), 0) -- No notifications when disabled
 end
 
 -- =============================================================================
@@ -955,6 +978,69 @@ T["vim commands"]["ZellijNewTab command exists after setup"] = function()
 
 	local exists = child.lua_get([[vim.fn.exists(':ZellijNewTab') == 2]])
 	eq(exists, true)
+end
+
+-- =============================================================================
+-- WRITE PRIMITIVES TESTS
+-- =============================================================================
+-- write_chars/write target a pane by id (no focus change) and build
+-- `zellij action write-chars|write -p <id> -- <args>`.
+-- =============================================================================
+T["write_chars()"] = new_set()
+
+T["write_chars()"]["is a function"] = function()
+	eq(child.lua_get([[type(Zellij.write_chars)]]), "function")
+end
+
+T["write_chars()"]["targets the pane by id"] = function()
+	child.lua([[Zellij.write_chars('terminal_3', 'hello')]])
+
+	local cmd = child.lua_get([[_G.captured_cmd]])
+	eq(cmd[1], "zellij")
+	eq(cmd[2], "action")
+	eq(cmd[3], "write-chars")
+	eq(cmd[4], "-p")
+	eq(cmd[5], "terminal_3")
+	eq(cmd[6], "--")
+	eq(cmd[7], "hello")
+end
+
+T["write_chars()"]["includes session from options"] = function()
+	child.lua([[Zellij.write_chars('terminal_3', 'hi', { session = 'work' })]])
+
+	local cmd = child.lua_get([[_G.captured_cmd]])
+	eq(cmd[2], "--session")
+	eq(cmd[3], "work")
+	eq(cmd[4], "action")
+	eq(cmd[5], "write-chars")
+end
+
+T["write()"] = new_set()
+
+T["write()"]["is a function"] = function()
+	eq(child.lua_get([[type(Zellij.write)]]), "function")
+end
+
+T["write()"]["writes a single byte value"] = function()
+	child.lua([[Zellij.write('terminal_3', '13')]])
+
+	local cmd = child.lua_get([[_G.captured_cmd]])
+	eq(cmd[1], "zellij")
+	eq(cmd[2], "action")
+	eq(cmd[3], "write")
+	eq(cmd[4], "-p")
+	eq(cmd[5], "terminal_3")
+	eq(cmd[6], "--")
+	eq(cmd[7], "13")
+end
+
+T["write()"]["accepts a list of bytes"] = function()
+	child.lua([[Zellij.write('terminal_3', { '27', '13' })]])
+
+	local cmd = child.lua_get([[_G.captured_cmd]])
+	eq(cmd[6], "--")
+	eq(cmd[7], "27")
+	eq(cmd[8], "13")
 end
 
 -- =============================================================================
