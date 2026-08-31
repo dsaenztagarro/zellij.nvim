@@ -12,12 +12,15 @@ Neovim plugin for seamless integration with [Zellij](https://zellij.dev/) termin
 - **Session support** for targeting specific Zellij sessions
 - **Configurable defaults** for pane behavior (floating, close-on-exit, etc.)
 - **Vim commands** for quick access (`:ZellijRun`, `:ZellijEdit`, `:ZellijNewTab`)
+- **Created pane id** reported back through `on_created`, so you can drive a pane after opening it
+- **Write to a pane** by id with `write_chars`/`write` (no focus change) — e.g. feed a live REPL
 
 ## Requirements
 
 - Neovim 0.9+ (uses `vim.system()`)
 - [Zellij](https://zellij.dev/) terminal multiplexer
 - Running inside a Zellij session (or specify a target session)
+- Pane-targeted writing (`write_chars`/`write`) needs a Zellij with `action write-chars --pane-id` (tested on 0.44.3)
 
 ## Installation
 
@@ -211,6 +214,47 @@ zellij.new_tab({
 | `cwd` | `string` | Working directory |
 | `session` | `string` | Target Zellij session |
 
+### Reporting the created pane id (`on_created`)
+
+`new_pane`, `run`, and `edit` accept an `on_created` callback. Zellij prints the id of the pane it just created (for example `terminal_3`); the callback receives that id so you can address the pane later — for instance to write into it. It is dispatched on the main loop (via `vim.schedule`), so it is safe to call editor APIs from inside it.
+
+```lua
+local zellij = require('zellij')
+
+zellij.run('ipython', {
+  floating = true,
+  name = 'repl',
+  on_created = function(pane_id)
+    vim.notify('REPL is ' .. pane_id) -- e.g. "REPL is terminal_3"
+  end,
+})
+```
+
+### `require('zellij').write_chars(pane_id, chars, opts?)`
+
+Write characters into an existing pane, addressed by its id (from `on_created`). Because it targets the pane by id, **focus does not move**. Returns the `vim.system` handle, so you can `:wait()` on it to order several writes.
+
+```lua
+local zellij = require('zellij')
+
+zellij.write_chars('terminal_3', 'print("hello")')
+```
+
+| Option | Type | Description |
+|--------|------|-------------|
+| `session` | `string` | Target Zellij session |
+
+### `require('zellij').write(pane_id, bytes, opts?)`
+
+Write raw bytes to a pane, addressed by its id. Useful for control bytes — for example a carriage return (`"13"`) to execute what you just wrote.
+
+```lua
+local zellij = require('zellij')
+
+zellij.write('terminal_3', '13')          -- carriage return
+zellij.write('terminal_3', { '27', '13' }) -- a list of byte values
+```
+
 ## Vim Commands
 
 The plugin registers these commands when `setup()` is called:
@@ -296,6 +340,31 @@ require('zellij').setup({
 
 -- Or per-command
 require('zellij').run('npm start', { session = 'backend' })
+```
+
+### Drive a persistent REPL
+
+Open one long-lived pane and feed the current line into it, keeping state between sends (the pane remembers earlier definitions because it is the same process):
+
+```lua
+local zellij = require('zellij')
+local repl -- remembered pane id
+
+local function ensure_repl()
+  if repl then return end
+  zellij.run('ipython', {
+    floating = true,
+    name = 'repl',
+    on_created = function(id) repl = id end,
+  })
+end
+
+vim.keymap.set('n', '<leader>rs', function()
+  ensure_repl()
+  if not repl then return end
+  zellij.write_chars(repl, vim.api.nvim_get_current_line())
+  zellij.write(repl, '13') -- carriage return = run
+end, { desc = 'Send line to Zellij IPython pane' })
 ```
 
 ## Development
